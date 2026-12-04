@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
+import time
 
 import cv2
 import numpy as np
@@ -17,6 +18,9 @@ except ImportError:
 
 DEBUG_DIR = Path("debug_runs")
 DEBUG_DIR.mkdir(exist_ok=True)
+
+# True daca un click pe tile il roteste in sens ORAR. Daca pe site se roteste antiorar, pune False.
+CLICK_ROTATES_CLOCKWISE = True
 
 
 def _get_font(size: int = 20):
@@ -98,25 +102,73 @@ def _denoise_if_noisy(tile_img: Image.Image, threshold: float = 10.0) -> Image.I
     return tile_img
 
 
+def _find_tile_boxes(img: Image.Image, rows: int = 3, cols: int = 3) -> list[tuple[int, int, int, int]] | None:
+    """Taie tile-urile exact pe continut (fara liniile albe dintre ele). None daca nu gaseste grila."""
+    arr = np.array(img.convert("RGB"))
+    white = arr.min(axis=2) > 235
+
+    def spans(profile: np.ndarray, n: int):
+        content = profile < 0.9
+        out, start = [], None
+        for i, v in enumerate(content):
+            if v and start is None:
+                start = i
+            elif not v and start is not None:
+                out.append((start, i))
+                start = None
+        if start is not None:
+            out.append((start, len(content)))
+        out = [s for s in out if s[1] - s[0] > 20]
+        return out if len(out) == n else None
+
+    xs = spans(white.mean(axis=0), cols)
+    ys = spans(white.mean(axis=1), rows)
+    if xs is None or ys is None:
+        return None
+    return [(x0, y0, x1, y1) for (y0, y1) in ys for (x0, x1) in xs]
+
+
+def _debug_reassembled(tiles: list[tuple[int, Image.Image]], rots: list[int], rows: int = 3, cols: int = 3) -> None:
+    """Salveaza imaginea reasamblata dupa rotatiile calculate."""
+    w, h = tiles[0][1].size
+    out = Image.new("RGB", (w * cols, h * rows), (255, 255, 255))
+    for (idx, t), k in zip(tiles, rots):
+        r, c = divmod(idx - 1, cols)
+        rotated = t.rotate(-90 * k if CLICK_ROTATES_CLOCKWISE else 90 * k, expand=True).resize((w, h))
+        out.paste(rotated, (c * w, r * h))
+    out.save(DEBUG_DIR / "reassembled.png")
+
+
 def solve_grid_rotation(img: Image.Image, rows: int = 3, cols: int = 3) -> dict:
-    """Reasambleaza o grila 3x3 rotita (90 deg/click) potrivind marginile adiacente cu OpenCV."""
-    tiles = _crop_grid_tiles(img, rows=rows, cols=cols)
-    pad = 6
+    """Reasambleaza o grila 3x3 rotita (90 deg/click) potrivind marginile si gradientul cu OpenCV."""
+    boxes = _find_tile_boxes(img, rows, cols)
+    if boxes:
+        tiles = [(i + 1, img.crop(b)) for i, b in enumerate(boxes)]
+        pad = 2
+    else:
+        tiles = _crop_grid_tiles(img, rows=rows, cols=cols)
+        pad = 8
+
+    def norm_edge(e):
+        return cv2.resize(e.reshape(1, -1, 3), (32, 1)).reshape(32, 3)
+
     rot_edges = []
     for _, tile in tiles:
         arr = np.array(tile.convert("RGB"), dtype=np.float32)
         variants = []
         for k in range(4):
-            r_arr = np.rot90(arr, -k)
-            top = r_arr[pad, pad:-pad]
-            bottom = r_arr[-pad - 1, pad:-pad]
-            left = r_arr[pad:-pad, pad]
-            right = r_arr[pad:-pad, -pad - 1]
-            t_res = cv2.resize(top.reshape(1, -1, 3), (32, 1)).reshape(32, 3)
-            b_res = cv2.resize(bottom.reshape(1, -1, 3), (32, 1)).reshape(32, 3)
-            l_res = cv2.resize(left.reshape(-1, 1, 3), (1, 32)).reshape(32, 3)
-            r_res = cv2.resize(right.reshape(-1, 1, 3), (1, 32)).reshape(32, 3)
-            variants.append((t_res, r_res, b_res, l_res))
+            r_arr = np.rot90(arr, -k if CLICK_ROTATES_CLOCKWISE else k)
+            top_out, top_in = r_arr[pad, pad:-pad], r_arr[pad + 2, pad:-pad]
+            bot_out, bot_in = r_arr[-pad - 1, pad:-pad], r_arr[-pad - 3, pad:-pad]
+            left_out, left_in = r_arr[pad:-pad, pad], r_arr[pad:-pad, pad + 2]
+            right_out, right_in = r_arr[pad:-pad, -pad - 1], r_arr[pad:-pad, -pad - 3]
+
+            variants.append((
+                (norm_edge(top_out), norm_edge(top_in)),
+                (norm_edge(right_out), norm_edge(right_in)),
+                (norm_edge(bot_out), norm_edge(bot_in)),
+                (norm_edge(left_out), norm_edge(left_in)),
+            ))
         rot_edges.append(variants)
 
     h_cost = np.zeros((9, 9, 4, 4), dtype=np.float32)
@@ -127,8 +179,18 @@ def solve_grid_rotation(img: Image.Image, rows: int = 3, cols: int = 3) -> dict:
                 continue
             for ki in range(4):
                 for kj in range(4):
-                    h_cost[i, j, ki, kj] = np.mean(np.abs(rot_edges[i][ki][1] - rot_edges[j][kj][3]))
-                    v_cost[i, j, ki, kj] = np.mean(np.abs(rot_edges[i][ki][2] - rot_edges[j][kj][0]))
+                    r_out, r_in = rot_edges[i][ki][1]
+                    l_out, l_in = rot_edges[j][kj][3]
+                    h_cost[i, j, ki, kj] = (
+                        np.mean(np.abs(r_out - l_out))
+                        + 0.4 * np.mean(np.abs((r_out - r_in) - (l_in - l_out)))
+                    )
+                    b_out, b_in = rot_edges[i][ki][2]
+                    t_out, t_in = rot_edges[j][kj][0]
+                    v_cost[i, j, ki, kj] = (
+                        np.mean(np.abs(b_out - t_out))
+                        + 0.4 * np.mean(np.abs((b_out - b_in) - (t_in - t_out)))
+                    )
 
     best_score = float("inf")
     best_rots = [0] * 9
@@ -155,10 +217,176 @@ def solve_grid_rotation(img: Image.Image, rows: int = 3, cols: int = 3) -> dict:
 
     dfs(0, 0.0)
 
-    cells = []
-    for idx, k in enumerate(best_rots, start=1):
-        cells.extend([idx] * k)
-    return {"cells": cells, "rows": 3, "cols": 3, "rotations": best_rots, "method": "opencv_edge_matching"}
+    try:
+        _debug_reassembled(tiles, best_rots, rows, cols)
+    except Exception as e:
+        print(f"  [!] Debug reassembled esuat: {e}")
+
+    rounds = [[idx for idx, k in enumerate(best_rots, start=1) if k >= rnd] for rnd in range(1, 4)]
+    cells = [idx for rnd in rounds for idx in rnd]
+    return {
+        "cells": cells,
+        "rounds": rounds,
+        "rows": 3,
+        "cols": 3,
+        "rotations": best_rots,
+        "score": float(best_score),
+        "method": "opencv_edge_matching",
+    }
+
+
+def apply_rotations(tile_locators: list, rotations: list[int], click_gap: float = 0.05, anim_s: float = 0.8) -> None:
+    """Da click pe tile-uri pe runde si asteapta animatia CSS dupa fiecare runda."""
+    for rnd in range(1, 4):
+        clicked = False
+        for idx, k in enumerate(rotations):
+            if k >= rnd:
+                tile_locators[idx].click()
+                clicked = True
+                time.sleep(click_gap)
+        if clicked:
+            time.sleep(anim_s)
+
+
+def solve_rotation_loop(tile_locators: list, grab_grid, max_attempts: int = 3) -> bool:
+    """Rezolva, aplica, face screenshot nou si verifica; repeta daca au ramas rotatii de facut."""
+    for attempt in range(max_attempts):
+        res = solve_grid_rotation(grab_grid())
+        print(f"  [rot] incercarea {attempt + 1}: rotatii={res['rotations']}")
+        if not any(res["rotations"]):
+            return True
+        apply_rotations(tile_locators, res["rotations"])
+    res = solve_grid_rotation(grab_grid())
+    return not any(res["rotations"])
+
+
+_TTT_LINES = [
+    (0, 1, 2), (3, 4, 5), (6, 7, 8),  # randuri
+    (0, 3, 6), (1, 4, 7), (2, 5, 8),  # coloane
+    (0, 4, 8), (2, 4, 6),             # diagonale
+]
+
+
+def _ttt_winner(board: list[str]) -> str | None:
+    for a, b, c in _TTT_LINES:
+        if board[a] != "." and board[a] == board[b] == board[c]:
+            return board[a]
+    return None
+
+
+def _ttt_count_threats(board: list[str], player: str) -> int:
+    """Numara cate linii au 2 piese ale lui `player` si 1 spatiu liber (furca = >= 2)."""
+    threats = 0
+    for a, b, c in _TTT_LINES:
+        vals = [board[a], board[b], board[c]]
+        if vals.count(player) == 2 and vals.count(".") == 1:
+            threats += 1
+    return threats
+
+
+def _ttt_minimax(board: list[str], is_max: bool, me: str, opp: str, depth: int) -> int:
+    w = _ttt_winner(board)
+    if w == me:
+        return 100 - depth
+    if w == opp:
+        return depth - 100
+    if "." not in board:
+        return 0
+
+    if is_max:
+        best = -999
+        for i in range(9):
+            if board[i] == ".":
+                board[i] = me
+                best = max(best, _ttt_minimax(board, False, me, opp, depth + 1))
+                board[i] = "."
+        return best
+    else:
+        best = 999
+        for i in range(9):
+            if board[i] == ".":
+                board[i] = opp
+                best = min(best, _ttt_minimax(board, True, me, opp, depth + 1))
+                board[i] = "."
+        return best
+
+
+def _is_tic_tac_toe_board(img: Image.Image) -> bool:
+    """Detecteaza vizual tabla de X si 0 din neal.fun (fundal gri deschis + cerc rosu / X albastru)."""
+    arr = np.array(img.convert("RGB"), dtype=np.float32)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    gray_bg = (np.abs(r - g) < 10) & (np.abs(g - b) < 10) & (r > 215) & (r < 252)
+    red_o = (r > 180) & (g < 80) & (b < 80)
+    blue_x = (b > 170) & (r < 90)
+    return float(np.mean(gray_bg)) > 0.70 and (float(np.mean(red_o)) > 0.002 or float(np.mean(blue_x)) > 0.002)
+
+
+def solve_tic_tac_toe(img: Image.Image) -> dict:
+    """Citeste tabla 3x3 de Tic Tac Toe cu OpenCV si alege mutarea optima pentru a castiga."""
+    tiles = _crop_grid_tiles(img, rows=3, cols=3)
+    board = ["."] * 9
+    for idx, tile in tiles:
+        arr = np.array(tile.convert("RGB"), dtype=np.float32)
+        h, w = arr.shape[:2]
+        # Ignoram marginile exterioare ale celulei ca sa evitam liniile grilei
+        inner = arr[int(h * 0.15):int(h * 0.85), int(w * 0.15):int(w * 0.85)]
+        r, g, b = inner[:, :, 0], inner[:, :, 1], inner[:, :, 2]
+        red_px = int(np.sum((r > 170) & (g < 90) & (b < 90)))
+        blue_px = int(np.sum((b > 160) & (r < 100)))
+        if red_px > 25 and red_px >= blue_px:
+            board[idx - 1] = "O"
+        elif blue_px > 25:
+            board[idx - 1] = "X"
+
+    # Pe neal.fun botul pune O (rosu), iar noi suntem X (albastru). Daca noi am pus deja O, inversam automat.
+    n_x, n_o = board.count("X"), board.count("O")
+    me, opp = ("O", "X") if n_x > n_o else ("X", "O")
+
+    if _ttt_winner(board) == me or "." not in board:
+        return {"cells": [], "rows": 3, "cols": 3, "board": board, "method": "tic_tac_toe_minimax"}
+
+    empty_cells = [i for i in range(9) if board[i] == "."]
+
+    # 1. Daca putem castiga imediat dintr-o mutare, o facem!
+    for i in empty_cells:
+        board[i] = me
+        if _ttt_winner(board) == me:
+            board[i] = "."
+            return {"cells": [i + 1], "rows": 3, "cols": 3, "board": board, "move": i + 1, "method": "tic_tac_toe_win"}
+        board[i] = "."
+
+    # 2. Daca adversarul castiga la mutarea urmatoare, il blocam obligatoriu!
+    for i in empty_cells:
+        board[i] = opp
+        if _ttt_winner(board) == opp:
+            board[i] = "."
+            return {"cells": [i + 1], "rows": 3, "cols": 3, "board": board, "move": i + 1, "method": "tic_tac_toe_block"}
+        board[i] = "."
+
+    # 3. Altfel alegem mutarea cu cel mai bun scor Minimax + bonus pentru furca (2 amenintari) si colturi
+    corners = {0, 2, 6, 8}
+    best_move = empty_cells[0]
+    best_val = -99999
+    for i in empty_cells:
+        board[i] = me
+        mm_score = _ttt_minimax(board, False, me, opp, 0)
+        threats = _ttt_count_threats(board, me)
+        # Bonus pentru creare furca (fork) si ocupare colturi (strategia care bate AI-ul neal.fun)
+        heuristic = mm_score * 10 + threats * 15 + (4 if i == 4 else (3 if i in corners else 0))
+        board[i] = "."
+        if heuristic > best_val:
+            best_val = heuristic
+            best_move = i
+
+    return {
+        "cells": [best_move + 1],
+        "rows": 3,
+        "cols": 3,
+        "board": board,
+        "me": me,
+        "move": best_move + 1,
+        "method": "tic_tac_toe_minimax",
+    }
 
 
 def _is_single_continuous_image(img: Image.Image, label: str, rows: int, cols: int, vlm: VLMClient) -> bool:
@@ -193,18 +421,39 @@ def solve_click(
     vlm: VLMClient,
     grid_size: tuple[int, int] | None = None,
 ) -> dict:
-    """Solver inteligent: separa grilele cu poze individuale de grilele dintr-o singura poza."""
+    """Solver inteligent: separa Tic Tac Toe, grilele de rotatie, poza unica si pozele independente."""
+    rows, cols = grid_size if grid_size else (3, 3)
+    instr_low = (instruction or "").lower()
+
+    # 0. Tic Tac Toe (Level 6: XOXO) - detectat dupa text sau vizual prin OpenCV
     if (
-        "reassemble" in instruction.lower()
-        or "intersection" in instruction.lower()
-        or "jigsaw" in label.lower()
+        "tic tac" in instr_low
+        or "xoxo" in instr_low
+        or (rows == 3 and cols == 3 and _is_tic_tac_toe_board(img))
     ):
+        return solve_tic_tac_toe(img)
+
+    # 1. Grila de rotatie (Level 5: Reassemble the Intersection)
+    is_rotation_grid = (
+        "reassemble" in instr_low
+        or "intersection" in instr_low
+        or "rotate" in instr_low
+        or "jigsaw" in label.lower()
+    )
+
+    if not is_rotation_grid and rows == 3 and cols == 3 and not instr_low.strip():
+        chk = vlm.ask_image(
+            img,
+            'Is this a 3x3 grid of rotated aerial road/intersection tiles that need to be rotated to connect? Return ONLY JSON: {"is_rot": true/false}',
+            max_tokens=20,
+        )
+        is_rotation_grid = str(chk.get("is_rot", False)).lower() == "true"
+
+    if is_rotation_grid:
         return solve_grid_rotation(img, rows=3, cols=3)
 
-    rows, cols = grid_size if grid_size else (3, 3)
-
     if grid_size is not None or "3x3" in label or "grid" in label:
-        if grid_size is None and any(k in instruction.lower() for k in ("stop sign", "crosswalk", "hydrant", "traffic light")):
+        if grid_size is None and any(k in instr_low for k in ("stop sign", "crosswalk", "hydrant", "traffic light")):
             rows, cols = 4, 4
 
         is_single_photo = _is_single_continuous_image(img, label, rows, cols, vlm)
@@ -296,10 +545,7 @@ def solve_click(
 
 
 def _isolate_dark_text(img: Image.Image) -> tuple[Image.Image | None, int]:
-    """Sterge liniile colorate din fundal (pastreaza doar cerneala inchisa) si numara caracterele.
-
-    Returneaza (imagine curatata, nr. caractere) sau (None, 0) daca imaginea nu are text inchis pe fond deschis.
-    """
+    """Sterge liniile colorate din fundal (pastreaza doar cerneala inchisa) si numara caracterele."""
     arr = np.array(img.convert("RGB"))
     h, w = arr.shape[:2]
     brightest = arr.max(axis=2)
