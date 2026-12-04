@@ -27,7 +27,7 @@ def _get_font(size: int = 20):
 
 
 def annotate_grid(img: Image.Image, rows: int = 3, cols: int = 3) -> Image.Image:
-    """Deseneaza linii si etichete mari 1..(rows*cols) pe orice grila (3x3, 4x4, etc.)."""
+    """Deseneaza linii si etichete mari 1..(rows*cols) in coltul stanga-sus al fiecarei celule."""
     annotated = img.convert("RGB").copy()
     draw = ImageDraw.Draw(annotated)
     w, h = annotated.size
@@ -46,6 +46,29 @@ def annotate_grid(img: Image.Image, rows: int = 3, cols: int = 3) -> Image.Image
             box_w = 34 if idx >= 10 else 26
             draw.rectangle([x0, y0, x0 + box_w, y0 + 28], fill=(0, 0, 0), outline=(255, 255, 0), width=2)
             draw.text((x0 + 6, y0 + 3), str(idx), fill=(255, 255, 0), font=font)
+            idx += 1
+    return annotated
+
+
+def annotate_grid_center(img: Image.Image, rows: int = 4, cols: int = 4) -> Image.Image:
+    """Deseneaza liniile grilei si numarul celulei chiar in CENTRUL fiecarui patrat."""
+    annotated = img.convert("RGB").copy()
+    draw = ImageDraw.Draw(annotated)
+    w, h = annotated.size
+    cw, ch = w / float(cols), h / float(rows)
+    font = _get_font(max(18, int(min(cw, ch) * 0.28)))
+
+    for c in range(1, cols):
+        draw.line([(int(c * cw), 0), (int(c * cw), h)], fill=(0, 255, 0), width=3)
+    for r in range(1, rows):
+        draw.line([(0, int(r * ch)), (w, int(r * ch))], fill=(0, 255, 0), width=3)
+
+    idx = 1
+    for r in range(rows):
+        for c in range(cols):
+            cx, cy = int((c + 0.5) * cw), int((r + 0.5) * ch)
+            draw.rectangle([cx - 18, cy - 16, cx + 18, cy + 16], fill=(0, 0, 0), outline=(0, 255, 0), width=2)
+            draw.text((cx - (11 if idx >= 10 else 6), cy - 10), str(idx), fill=(255, 255, 0), font=font)
             idx += 1
     return annotated
 
@@ -75,6 +98,94 @@ def _denoise_if_noisy(tile_img: Image.Image, threshold: float = 10.0) -> Image.I
     return tile_img
 
 
+def solve_grid_rotation(img: Image.Image, rows: int = 3, cols: int = 3) -> dict:
+    """Reasambleaza o grila 3x3 rotita (90 deg/click) potrivind marginile adiacente cu OpenCV."""
+    tiles = _crop_grid_tiles(img, rows=rows, cols=cols)
+    pad = 6
+    rot_edges = []
+    for _, tile in tiles:
+        arr = np.array(tile.convert("RGB"), dtype=np.float32)
+        variants = []
+        for k in range(4):
+            r_arr = np.rot90(arr, -k)
+            top = r_arr[pad, pad:-pad]
+            bottom = r_arr[-pad - 1, pad:-pad]
+            left = r_arr[pad:-pad, pad]
+            right = r_arr[pad:-pad, -pad - 1]
+            t_res = cv2.resize(top.reshape(1, -1, 3), (32, 1)).reshape(32, 3)
+            b_res = cv2.resize(bottom.reshape(1, -1, 3), (32, 1)).reshape(32, 3)
+            l_res = cv2.resize(left.reshape(-1, 1, 3), (1, 32)).reshape(32, 3)
+            r_res = cv2.resize(right.reshape(-1, 1, 3), (1, 32)).reshape(32, 3)
+            variants.append((t_res, r_res, b_res, l_res))
+        rot_edges.append(variants)
+
+    h_cost = np.zeros((9, 9, 4, 4), dtype=np.float32)
+    v_cost = np.zeros((9, 9, 4, 4), dtype=np.float32)
+    for i in range(9):
+        for j in range(9):
+            if i == j:
+                continue
+            for ki in range(4):
+                for kj in range(4):
+                    h_cost[i, j, ki, kj] = np.mean(np.abs(rot_edges[i][ki][1] - rot_edges[j][kj][3]))
+                    v_cost[i, j, ki, kj] = np.mean(np.abs(rot_edges[i][ki][2] - rot_edges[j][kj][0]))
+
+    best_score = float("inf")
+    best_rots = [0] * 9
+    cur = [0] * 9
+
+    def dfs(pos: int, score: float) -> None:
+        nonlocal best_score, best_rots
+        if score >= best_score:
+            return
+        if pos == 9:
+            best_score = score
+            best_rots = cur.copy()
+            return
+        r, c = divmod(pos, 3)
+        for k in range(4):
+            add = 0.0
+            if c > 0:
+                add += h_cost[pos - 1, pos, cur[pos - 1], k]
+            if r > 0:
+                add += v_cost[pos - 3, pos, cur[pos - 3], k]
+            if score + add < best_score:
+                cur[pos] = k
+                dfs(pos + 1, score + add)
+
+    dfs(0, 0.0)
+
+    cells = []
+    for idx, k in enumerate(best_rots, start=1):
+        cells.extend([idx] * k)
+    return {"cells": cells, "rows": 3, "cols": 3, "rotations": best_rots, "method": "opencv_edge_matching"}
+
+
+def _is_single_continuous_image(img: Image.Image, label: str, rows: int, cols: int, vlm: VLMClient) -> bool:
+    """Identifica daca grila este O SINGURA poza taiata in bucati sau poze independente."""
+    if rows >= 4 or cols >= 4:
+        return True
+    prompt = (
+        f"Look at this {rows}x{cols} grid. Is it ONE single continuous photograph split into {rows * cols} squares, "
+        "or separate unrelated photos in each square?\n"
+        'Return ONLY valid JSON: {"single_continuous_photo": true/false}'
+    )
+    res = vlm.ask_image(img, prompt, max_tokens=30)
+    return str(res.get("single_continuous_photo", False)).lower() == "true"
+
+
+def _parse_vlm_bbox(raw_box: list, w: int, h: int) -> tuple[float, float, float, float] | None:
+    """Converteste bbox-ul VLM in pixeli reali (indiferent daca VLM a folosit 0..1, 0..1000 sau pixeli)."""
+    if not (isinstance(raw_box, list) and len(raw_box) == 4):
+        return None
+    vals = [float(v) for v in raw_box]
+    if max(vals) <= 1.0:
+        return vals[0] * w, vals[1] * h, vals[2] * w, vals[3] * h
+    if max(vals) > max(w, h) or (w <= 600 and h <= 600 and max(vals) > 460):
+        return vals[0] * w / 1000.0, vals[1] * h / 1000.0, vals[2] * w / 1000.0, vals[3] * h / 1000.0
+    return vals[0], vals[1], vals[2], vals[3]
+
+
 def solve_click(
     img: Image.Image,
     label: str,
@@ -82,68 +193,97 @@ def solve_click(
     vlm: VLMClient,
     grid_size: tuple[int, int] | None = None,
 ) -> dict:
-    """Solver pentru grile 3x3 / 4x4 (per-tile sau Set-of-Mark) si click pe coordonate."""
+    """Solver inteligent: separa grilele cu poze individuale de grilele dintr-o singura poza."""
+    if (
+        "reassemble" in instruction.lower()
+        or "intersection" in instruction.lower()
+        or "jigsaw" in label.lower()
+    ):
+        return solve_grid_rotation(img, rows=3, cols=3)
+
     rows, cols = grid_size if grid_size else (3, 3)
 
-    # 1. Grila 3x3 cu 9 poze independente -> descriere oarba in paralel + potrivire pe text
-    if label == "3x3 grid selection" and rows == 3 and cols == 3:
-        tiles = _crop_grid_tiles(img, rows=3, cols=3)
+    if grid_size is not None or "3x3" in label or "grid" in label:
+        if grid_size is None and any(k in instruction.lower() for k in ("stop sign", "crosswalk", "hydrant", "traffic light")):
+            rows, cols = 4, 4
+
+        is_single_photo = _is_single_continuous_image(img, label, rows, cols, vlm)
+
+        # RAMURA A: O singura poza taiata in bucati -> localizam obiectul pe poza intreaga, apoi luam celulele
+        if is_single_photo:
+            w, h = img.size
+            prompt = (
+                f"Target object to locate: {instruction}.\n"
+                f"Look at this entire continuous image (width={w}, height={h} pixels). Ignore the thin white grid lines.\n"
+                "Find the bounding box [x1, y1, x2, y2] in PIXELS around the target object itself "
+                "(for a Stop Sign, include the entire red octagonal sign board from top edge to bottom edge, "
+                "but EXCLUDE the thin metal pole underneath).\n"
+                'Return ONLY valid JSON: {"object_found": true/false, "bbox_px": [x1, y1, x2, y2]}'
+            )
+            res = vlm.ask_image(img, prompt, max_tokens=80)
+            if str(res.get("object_found", True)).lower() == "false":
+                return {"cells": [], "rows": rows, "cols": cols, "mode": "single_photo_bbox"}
+
+            parsed = _parse_vlm_bbox(res.get("bbox_px"), w, h)
+            if not parsed:
+                return {"cells": [], "rows": rows, "cols": cols, "mode": "single_photo_bbox"}
+
+            x1, y1, x2, y2 = parsed
+            dbg = img.convert("RGB").copy()
+            ImageDraw.Draw(dbg).rectangle([x1, y1, x2, y2], outline=(0, 255, 0), width=4)
+            dbg.save(DEBUG_DIR / "last_detected_object.png")
+
+            cw, ch = w / float(cols), h / float(rows)
+            cells = []
+            idx = 1
+            for r in range(rows):
+                for c in range(cols):
+                    cx1, cy1, cx2, cy2 = c * cw, r * ch, (c + 1) * cw, (r + 1) * ch
+                    ix1, iy1 = max(x1, cx1), max(y1, cy1)
+                    ix2, iy2 = min(x2, cx2), min(y2, cy2)
+                    if (ix2 - ix1) > 0 and (iy2 - iy1) > 0 and ((ix2 - ix1) * (iy2 - iy1)) > 0.04 * (cw * ch):
+                        cells.append(idx)
+                    idx += 1
+            return {
+                "cells": cells,
+                "rows": rows,
+                "cols": cols,
+                "mode": "single_photo_bbox",
+                "bbox_px": [round(x1), round(y1), round(x2), round(y2)],
+            }
+
+        # RAMURA B: Mai multe poze separate (ex: 3x3 cu masini, legume etc.) -> analiza per-tile in paralel
+        tiles = _crop_grid_tiles(img, rows=rows, cols=cols)
 
         def describe_tile(item: tuple[int, Image.Image]) -> tuple[int, str]:
             idx, tile_img = item
             clean_tile = _denoise_if_noisy(tile_img)
             prompt = (
-                "Describe concisely in 1-2 sentences all visible objects, vehicles, people, "
-                "structures, and street elements in this image. Include partially visible "
-                "objects in the background, corners, or edges, without inventing things that are not there. "
+                "Identify the exact main subject in this photo in 1 short sentence. "
+                "Specify if it is a real food/plant, a fruit, a vegetable, a vehicle, or a plastic toy/cartoon character. "
                 'Return ONLY valid JSON: {"scene": "<description>"}'
             )
-            res = vlm.ask_image(clean_tile, prompt, max_tokens=90)
+            res = vlm.ask_image(clean_tile, prompt, max_tokens=70)
             return idx, str(res.get("scene") or res.get("raw", ""))
 
         with ThreadPoolExecutor(max_workers=9) as pool:
             descriptions = dict(pool.map(describe_tile, tiles))
 
-        desc_block = "\n".join(f"{i}: {descriptions[i]}" for i in range(1, 10))
+        desc_block = "\n".join(f"{i}: {descriptions[i]}" for i in range(1, rows * cols + 1))
         match_prompt = (
             f"CAPTCHA instruction: {instruction}\n\n"
-            f"Descriptions of the 9 grid tiles:\n{desc_block}\n\n"
-            "Select all tile numbers (1 to 9) whose description mentions the requested target "
-            "(including partially visible, background, or corner mentions). "
-            "Be strict about object categories (e.g. a bus, motorcycle, or fire hydrant is NOT a car).\n"
+            f"Descriptions of the {rows * cols} grid tiles:\n{desc_block}\n\n"
+            f"Select all tile numbers (1 to {rows * cols}) that match '{instruction}' in everyday culinary/common sense "
+            "(for example: carrots, onions, eggplants, tomatoes, corn, broccoli, peppers are vegetables; "
+            "bananas, grapes, apples, avocados are fruits; plastic toys like Mr. Potato Head are NOT real vegetables; "
+            "a bus or motorcycle is NOT a car).\n"
             'Return ONLY valid JSON: {"cells": [<int>]}'
         )
         match_res = vlm.ask_text(match_prompt, max_tokens=80)
         raw_cells = match_res.get("cells", [])
-        cells = [int(c) for c in raw_cells if str(c).isdigit() and 1 <= int(c) <= 9]
-        return {"cells": sorted(set(cells)), "rows": 3, "cols": 3, "per_cell": descriptions}
+        cells = [int(c) for c in raw_cells if str(c).isdigit() and 1 <= int(c) <= rows * cols]
+        return {"cells": sorted(set(cells)), "rows": rows, "cols": cols, "mode": "per_tile_independent", "per_cell": descriptions}
 
-    # 2. Orice grila full-image sau 4x4 (ex: Stop Signs) -> verificare paralela pe fiecare patrat
-    if grid_size is not None or "3x3" in label or "grid" in label:
-        total = rows * cols
-        tiles = _crop_grid_tiles(img, rows=rows, cols=cols)
-
-        def check_part(item: tuple[int, Image.Image]) -> tuple[int, dict]:
-            idx, tile_img = item
-            prompt = (
-                f"CAPTCHA instruction: {instruction}\n"
-                "You are inspecting ONE square tile from a CAPTCHA grid.\n"
-                "Does this tile show ANY part of the requested object (red sign board, letters, colored border, or target object)?\n"
-                "Ignore small blue checkmark icons in the corner, sky, houses, trees, or plain poles.\n"
-                'Return ONLY valid JSON: {"what": "<3-5 words>", "contains_target": true/false}'
-            )
-            res = vlm.ask_image(tile_img, prompt, max_tokens=70)
-            return idx, res
-
-        with ThreadPoolExecutor(max_workers=min(16, total)) as pool:
-            results = dict(pool.map(check_part, tiles))
-
-        cells = [
-            idx for idx in range(1, total + 1)
-            if str(results[idx].get("contains_target", False)).lower() == "true"
-        ]
-        return {"cells": cells, "rows": rows, "cols": cols, "per_cell": results}
-    
     # 3. Click pe coordonate libere (litere, forme, culori, ordine)
     w, h = img.size
     prompt = (
@@ -162,7 +302,7 @@ def _isolate_dark_text(img: Image.Image) -> tuple[Image.Image | None, int]:
     """
     arr = np.array(img.convert("RGB"))
     h, w = arr.shape[:2]
-    brightest = arr.max(axis=2)  # liniile colorate au macar un canal luminos; cerneala neagra nu
+    brightest = arr.max(axis=2)
     ink = (brightest < 90).astype(np.uint8) * 255
     ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     coverage = float(ink.mean()) / 255.0
@@ -175,13 +315,11 @@ def _isolate_dark_text(img: Image.Image) -> tuple[Image.Image | None, int]:
         if stats[i, cv2.CC_STAT_HEIGHT] > 0.3 * h and stats[i, cv2.CC_STAT_AREA] > 0.004 * h * w
     )
 
-    # Rampa lina (nu binarizare dura), ca literele sa ramana netede pentru VLM
     soft = np.clip((brightest.astype(np.float32) - 60.0) / 80.0, 0.0, 1.0) * 255.0
     soft = cv2.GaussianBlur(soft.astype(np.uint8), (3, 3), 0)
     return Image.fromarray(soft).convert("RGB"), chars
 
 
-# Caractere pe care VLM-ul le incurca des in fonturi distorsionate (in ordinea probabilitatii)
 _CONFUSABLE = {
     "O": "D0QCU", "D": "O0BP", "0": "ODQ", "Q": "O0G", "C": "GO", "G": "C6Q", "U": "VO",
     "S": "5Z8", "Z": "S27", "5": "S", "2": "Z", "8": "BS", "B": "8DRE", "3": "B8",
@@ -199,7 +337,6 @@ def _rank_by_votes(answers: list[str], length: int, limit: int = 30) -> list[str
         votes: dict[str, float] = {}
         for a in same_len:
             votes[a[i]] = votes.get(a[i], 0.0) + 1.0
-        # Caracterele usor de confundat primesc un vot mic, chiar daca nicio citire nu le-a vazut
         weights = dict(votes)
         for ch, v in votes.items():
             for rank, alt in enumerate(_CONFUSABLE.get(ch, "")):
@@ -216,10 +353,7 @@ def solve_normal(
     vlm: VLMClient,
     frames: list[Image.Image] | None = None,
 ) -> dict:
-    """Solver pentru text distorsionat si aritmetica.
-
-    frames: cadre ale aceluiasi CAPTCHA animat; fiecare deformeaza altfel literele, deci le votam impreuna.
-    """
+    """Solver pentru text distorsionat si aritmetica."""
     if "arithmetic" in label:
         prompt = (
             "Read the math expression in this CAPTCHA image and compute the exact integer result. "
